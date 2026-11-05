@@ -33,15 +33,17 @@ type globalAddressesAndPorts struct {
 
 type networkInfo struct {
 	networkPolicy                         asdbv1.AerospikeNetworkPolicy
-	hostIP                                string
-	podIP                                 string
-	internalIP                            string
-	externalIP                            string
 	configureAccessIP                     string
 	configuredAlterAccessIP               string
 	loadBalancerAlternateAccessAddress    string
 	loadBalancerTLSAlternateAccessAddress string
 	serviceTLSName                        string
+
+	// All IP families, primary first.
+	podIPs      []string
+	hostIPs     []string
+	internalIPs []string
+	externalIPs []string
 
 	customAccessNetworkIPs             []string
 	customTLSAccessNetworkIPs          []string
@@ -67,6 +69,7 @@ type networkInfo struct {
 
 	multiPodPerHost bool
 	hostNetwork     bool
+	advertiseIPv6   bool
 }
 
 const (
@@ -99,9 +102,10 @@ func (initp *InitParams) setNetworkInfo(ctx context.Context) error {
 		multiPodPerHost: asdbv1.GetBool(initp.aeroCluster.Spec.PodSpec.MultiPodPerHost),
 		networkPolicy:   initp.aeroCluster.Spec.AerospikeNetworkPolicy,
 		hostNetwork:     initp.aeroCluster.Spec.PodSpec.HostNetwork,
-		hostIP:          os.Getenv("MY_HOST_IP"),
-		podIP:           os.Getenv("MY_POD_IP"),
-		internalIP:      os.Getenv("MY_HOST_IP"),
+		podIPs:          []string{os.Getenv("MY_POD_IP")},
+		hostIPs:         []string{os.Getenv("MY_HOST_IP")},
+		internalIPs:     []string{os.Getenv("MY_HOST_IP")},
+		advertiseIPv6:   asdbv1.GetAdvertiseIPv6(&initp.rack.AerospikeConfig),
 		loadBalancerAlternateAccessAddress: initp.aeroCluster.Spec.
 			AerospikeNetworkPolicy.LoadBalancerAlternateAccessAddress,
 		loadBalancerTLSAlternateAccessAddress: initp.aeroCluster.Spec.
@@ -322,8 +326,8 @@ func (initp *InitParams) setIPAndPorts(ctx context.Context) (err error) {
 	}
 
 	if initp.isNodeNetwork() {
-		if netInfo.internalIP, netInfo.externalIP, netInfo.configureAccessIP,
-			netInfo.configuredAlterAccessIP, err = getHostIPS(ctx, initp.k8sClient, netInfo.hostIP); err != nil {
+		if netInfo.internalIPs, netInfo.externalIPs, netInfo.configureAccessIP,
+			netInfo.configuredAlterAccessIP, err = getHostIPS(ctx, initp.k8sClient, netInfo.hostIPs[0]); err != nil {
 			return err
 		}
 	}
@@ -336,6 +340,15 @@ func (initp *InitParams) setIPAndPorts(ctx context.Context) (err error) {
 	}, pod)
 	if err != nil {
 		return err
+	}
+
+	// status.podIPs lists status.podIP (MY_POD_IP) first. On a pod's first start kubelet may not have
+	// published it yet, so keep the MY_POD_IP seed until it has.
+	if len(pod.Status.PodIPs) > 0 {
+		netInfo.podIPs = make([]string, 0, len(pod.Status.PodIPs))
+		for _, podIP := range pod.Status.PodIPs {
+			netInfo.podIPs = append(netInfo.podIPs, podIP.IP)
+		}
 	}
 
 	initp.logger.Info("Gathering custom Interface related info if given")
@@ -424,44 +437,109 @@ func (initp *InitParams) isNodeNetwork() bool {
 	return networkSet.Len() > 2
 }
 
+// firstIP returns the primary entry of a primary-first IP list, or "" if it is empty.
+func firstIP(ips []string) string {
+	if len(ips) == 0 {
+		return ""
+	}
+
+	return ips[0]
+}
+
+// isIPv6 reports whether addr is an IPv6 address literal. DNS names are not.
+func isIPv6(addr string) bool {
+	ip := net.ParseIP(addr)
+	return ip != nil && ip.To4() == nil
+}
+
+// familyIPs holds at most one address per IP family.
+type familyIPs struct {
+	v4, v6 string
+}
+
+func (f *familyIPs) set(addr string) {
+	switch {
+	case net.ParseIP(addr) == nil:
+		return
+	case isIPv6(addr):
+		f.v6 = addr
+	default:
+		f.v4 = addr
+	}
+}
+
+func (f *familyIPs) get(ipv4 bool) string {
+	if ipv4 {
+		return f.v4
+	}
+
+	return f.v6
+}
+
+// ordered returns the set addresses with the given primary family first.
+func (f *familyIPs) ordered(primaryIPv4 bool) []string {
+	ips := make([]string, 0, 2)
+
+	for _, ipv4 := range []bool{primaryIPv4, !primaryIPv4} {
+		if ip := f.get(ipv4); ip != "" {
+			ips = append(ips, ip)
+		}
+	}
+
+	return ips
+}
+
+// getHostIPS returns the node's internal and external IPs, at most one per family, with hostIP's
+// family first. A missing primary-family address falls back to hostIP, as before; a missing
+// secondary-family external IP falls back to that family's internal IP, mirroring the primary.
 // Note: the IPs returned from here should match the IPs used in the node summary.
 func getHostIPS(ctx context.Context, k8sClient client.Client, hostIP string) (
-	internalIP, externalIP, configuredAccessIP, configuredAlternateAccessIP string, err error) {
-	internalIP = hostIP
-	externalIP = hostIP
+	internalIPs, externalIPs []string, configuredAccessIP, configuredAlternateAccessIP string, err error) {
+	internalIPs = []string{hostIP}
+	externalIPs = []string{hostIP}
 	nodeList := &corev1.NodeList{}
 
-	// Get External IP
 	if err := k8sClient.List(ctx, nodeList); err != nil {
-		return internalIP, externalIP, configuredAccessIP, configuredAlternateAccessIP, err
+		return internalIPs, externalIPs, configuredAccessIP, configuredAlternateAccessIP, err
 	}
+
+	primaryIPv4 := !isIPv6(hostIP)
 
 	for idx := range nodeList.Items {
 		node := &nodeList.Items[idx]
-		nodeInternalIP := ""
-		nodeExternalIP := ""
 		matchFound := false
 
+		var nodeInternalIPs, nodeExternalIPs familyIPs
+
+		// Per-family last-wins, as before, so the IPv4 pick is unchanged.
 		for _, add := range node.Status.Addresses {
 			if add.Address == hostIP {
 				matchFound = true
 			}
 
-			if add.Type == corev1.NodeInternalIP && net.ParseIP(add.Address).To4() != nil {
-				nodeInternalIP = add.Address
-			} else if add.Type == corev1.NodeExternalIP && net.ParseIP(add.Address).To4() != nil {
-				nodeExternalIP = add.Address
+			switch add.Type { //nolint:exhaustive // other address types are hostnames
+			case corev1.NodeInternalIP:
+				nodeInternalIPs.set(add.Address)
+			case corev1.NodeExternalIP:
+				nodeExternalIPs.set(add.Address)
 			}
 		}
 
 		if matchFound {
-			if nodeInternalIP != "" {
-				internalIP = nodeInternalIP
+			if nodeInternalIPs.get(primaryIPv4) == "" {
+				nodeInternalIPs.set(hostIP)
 			}
 
-			if nodeExternalIP != "" {
-				externalIP = nodeExternalIP
+			if nodeExternalIPs.get(primaryIPv4) == "" {
+				nodeExternalIPs.set(hostIP)
 			}
+
+			if nodeExternalIPs.get(!primaryIPv4) == "" {
+				nodeExternalIPs.set(nodeInternalIPs.get(!primaryIPv4))
+			}
+
+			internalIPs = nodeInternalIPs.ordered(primaryIPv4)
+			externalIPs = nodeExternalIPs.ordered(primaryIPv4)
 
 			if ip, exists := node.Labels[configuredAccessIPLabel]; exists {
 				configuredAccessIP = ip
@@ -475,7 +553,7 @@ func getHostIPS(ctx context.Context, k8sClient client.Client, hostIP string) (
 		}
 	}
 
-	return internalIP, externalIP, configuredAccessIP, configuredAlternateAccessIP, nil
+	return internalIPs, externalIPs, configuredAccessIP, configuredAlternateAccessIP, nil
 }
 
 // parseCustomNetworkIP function parses the network IPs for the given list of network names

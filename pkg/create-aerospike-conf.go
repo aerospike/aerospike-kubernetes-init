@@ -28,9 +28,15 @@ const (
 	alternateAccess       = "alternate-access"
 	tlsAccess             = "tls-access"
 	tlsAlternateAccess    = "tls-alternate-access"
+	address               = "address"
+	tlsAddress            = "tls-address"
 )
 
 func (initp *InitParams) createAerospikeConf() error {
+	if err := initp.checkPrimaryFamily(); err != nil {
+		return err
+	}
+
 	data, err := os.ReadFile(aerospikeTemplateConf)
 	if err != nil {
 		return err
@@ -42,39 +48,58 @@ func (initp *InitParams) createAerospikeConf() error {
 	confString = strings.ReplaceAll(confString, "ENV_NODE_ID", initp.nodeID)
 
 	if initp.networkInfo.servicePort != 0 {
-		confString = initp.substituteEndpoint(
+		if confString, err = initp.substituteEndpoint(
 			initp.networkInfo.networkPolicy.AccessType, access, initp.networkInfo.configureAccessIP,
-			"", initp.networkInfo.customAccessNetworkIPs, confString)
-		confString = initp.substituteEndpoint(
+			"", initp.networkInfo.customAccessNetworkIPs, confString); err != nil {
+			return err
+		}
+
+		if confString, err = initp.substituteEndpoint(
 			initp.networkInfo.networkPolicy.AlternateAccessType, alternateAccess, initp.networkInfo.configuredAlterAccessIP,
 			initp.networkInfo.loadBalancerAlternateAccessAddress, initp.networkInfo.customAlternateAccessNetworkIPs,
-			confString)
+			confString); err != nil {
+			return err
+		}
 	}
 
 	if initp.networkInfo.serviceTLSPort != 0 {
-		confString = initp.substituteEndpoint(
+		if confString, err = initp.substituteEndpoint(
 			initp.networkInfo.networkPolicy.TLSAccessType, tlsAccess, initp.networkInfo.configureAccessIP,
-			"", initp.networkInfo.customTLSAccessNetworkIPs, confString)
-		confString = initp.substituteEndpoint(
+			"", initp.networkInfo.customTLSAccessNetworkIPs, confString); err != nil {
+			return err
+		}
+
+		if confString, err = initp.substituteEndpoint(
 			initp.networkInfo.networkPolicy.TLSAlternateAccessType, tlsAlternateAccess,
 			initp.networkInfo.configuredAlterAccessIP, initp.networkInfo.loadBalancerTLSAlternateAccessAddress,
-			initp.networkInfo.customTLSAlternateAccessNetworkIPs, confString)
+			initp.networkInfo.customTLSAlternateAccessNetworkIPs,
+			confString); err != nil {
+			return err
+		}
 	}
 
 	if initp.networkInfo.fabricPort != 0 &&
 		initp.networkInfo.networkPolicy.FabricType == asdbv1.AerospikeNetworkTypeCustomInterface {
-		for _, ip := range initp.networkInfo.customFabricNetworkIPs {
-			confString = strings.ReplaceAll(confString, "fabric {",
-				fmt.Sprintf("fabric {\n        address %s", ip))
+		var fabricIPs []string
+
+		if fabricIPs, err = initp.advertisableIPs(asdbv1.ConfKeyNetworkFabric,
+			initp.networkInfo.customFabricNetworkIPs); err != nil {
+			return err
 		}
+
+		confString = insertAddresses(confString, asdbv1.ConfKeyNetworkFabric, address, fabricIPs)
 	}
 
 	if initp.networkInfo.fabricTLSPort != 0 &&
 		initp.networkInfo.networkPolicy.TLSFabricType == asdbv1.AerospikeNetworkTypeCustomInterface {
-		for _, ip := range initp.networkInfo.customTLSFabricNetworkIPs {
-			confString = strings.ReplaceAll(confString, "fabric {",
-				fmt.Sprintf("fabric {\n        tls-address %s", ip))
+		var fabricIPs []string
+
+		if fabricIPs, err = initp.advertisableIPs(asdbv1.ConfKeyNetworkFabric,
+			initp.networkInfo.customTLSFabricNetworkIPs); err != nil {
+			return err
 		}
+
+		confString = insertAddresses(confString, asdbv1.ConfKeyNetworkFabric, tlsAddress, fabricIPs)
 	}
 
 	readFile, err := os.Open(peers)
@@ -107,26 +132,27 @@ func (initp *InitParams) createAerospikeConf() error {
 	// If host networking is used force heartbeat and fabric to advertise network
 	// interface bound to K8s node's host network.
 	if initp.networkInfo.hostNetwork {
-		// 8 spaces, fixed in config writer file config manager lib
-		// TODO: The search pattern is not robust. Add a better marker in management lib.
+		var hostIPs []string
+
+		if hostIPs, err = initp.advertisableIPs(asdbv1.ConfKeyNetworkHeartbeat+"/"+asdbv1.ConfKeyNetworkFabric,
+			initp.networkInfo.podIPs); err != nil {
+			return err
+		}
+
 		if initp.networkInfo.heartBeatPort != 0 {
-			confString = strings.ReplaceAll(confString, "heartbeat {",
-				fmt.Sprintf("heartbeat {\n        address %s", initp.networkInfo.podIP))
+			confString = insertAddresses(confString, asdbv1.ConfKeyNetworkHeartbeat, address, hostIPs)
 		}
 
 		if initp.networkInfo.heartBeatTLSPort != 0 {
-			confString = strings.ReplaceAll(confString, "heartbeat {",
-				fmt.Sprintf("heartbeat {\n        tls-address %s", initp.networkInfo.podIP))
+			confString = insertAddresses(confString, asdbv1.ConfKeyNetworkHeartbeat, tlsAddress, hostIPs)
 		}
 
 		if initp.networkInfo.fabricPort != 0 {
-			confString = strings.ReplaceAll(confString, "fabric {",
-				fmt.Sprintf("fabric {\n        address %s", initp.networkInfo.podIP))
+			confString = insertAddresses(confString, asdbv1.ConfKeyNetworkFabric, address, hostIPs)
 		}
 
 		if initp.networkInfo.fabricTLSPort != 0 {
-			confString = strings.ReplaceAll(confString, "fabric {",
-				fmt.Sprintf("fabric {\n        tls-address %s", initp.networkInfo.podIP))
+			confString = insertAddresses(confString, asdbv1.ConfKeyNetworkFabric, tlsAddress, hostIPs)
 		}
 	}
 
@@ -187,14 +213,63 @@ func (initp *InitParams) updateNamespaceRackID(confString string) string {
 	return result
 }
 
+// checkPrimaryFamily rejects an IPv6-primary pod without advertise-ipv6: the server would drop every
+// IPv6 address, including the heartbeat seeds, so the cluster could never form.
+func (initp *InitParams) checkPrimaryFamily() error {
+	podIP := firstIP(initp.networkInfo.podIPs)
+	if isIPv6(podIP) && !initp.networkInfo.advertiseIPv6 {
+		return fmt.Errorf("pod IP %s is IPv6, the cluster's primary IP family: set advertise-ipv6 true in "+
+			"aerospikeConfig.service", podIP)
+	}
+
+	return nil
+}
+
+// insertAddresses adds one "<key> <ip>" line per IP, in order, at the top of every "<stanza> {" block.
+func insertAddresses(confString, stanza, key string, ips []string) string {
+	var lines strings.Builder
+
+	// 8 spaces, fixed in config writer file config manager lib
+	// TODO: The search pattern is not robust. Add a better marker in management lib.
+	for _, ip := range ips {
+		fmt.Fprintf(&lines, "\n        %s %s", key, ip)
+	}
+
+	return strings.ReplaceAll(confString, stanza+" {", stanza+" {"+lines.String())
+}
+
+// advertisableIPs drops IPv6 addresses unless advertise-ipv6 is set, since the server would discard
+// them anyway, and keeps the order because clients try addresses in order. It errors when that
+// leaves nothing: the server would otherwise start unable to form a cluster, with no hint why.
+func (initp *InitParams) advertisableIPs(use string, ips []string) ([]string, error) {
+	if initp.networkInfo.advertiseIPv6 {
+		return ips, nil
+	}
+
+	filtered := make([]string, 0, len(ips))
+
+	for _, ip := range ips {
+		if !isIPv6(ip) {
+			filtered = append(filtered, ip)
+		}
+	}
+
+	if len(filtered) == 0 && len(ips) != 0 {
+		return nil, fmt.Errorf("no IPv4 address available for %s (found %v): set advertise-ipv6 true in "+
+			"aerospikeConfig.service to use IPv6", use, ips)
+	}
+
+	return filtered, nil
+}
+
 // Update access addresses in the configuration file
 // Compute the access endpoints based on network policy.
 // As a kludge the computed values are stored late to update node summary.
 func (initp *InitParams) substituteEndpoint(networkType asdbv1.AerospikeNetworkType,
-	addressType, configuredIP, loadBalancerAddress string, interfaceIPs []string, confString string) string {
+	addressType, configuredIP, loadBalancerAddress string, interfaceIPs []string, confString string) (string, error) {
 	var (
-		accessAddress []string
-		accessPort    int32
+		accessAddresses []string
+		accessPort      int32
 	)
 
 	servicePort := initp.networkInfo.servicePort
@@ -208,15 +283,15 @@ func (initp *InitParams) substituteEndpoint(networkType asdbv1.AerospikeNetworkT
 	//nolint:exhaustive // fallback to default
 	switch networkType {
 	case asdbv1.AerospikeNetworkTypePod:
-		accessAddress = append(accessAddress, initp.networkInfo.podIP)
+		accessAddresses = initp.networkInfo.podIPs
 		accessPort = servicePort
 
 	case asdbv1.AerospikeNetworkTypeHostInternal:
-		accessAddress = append(accessAddress, initp.networkInfo.internalIP)
+		accessAddresses = initp.networkInfo.internalIPs
 		accessPort = mappedServicePort
 
 	case asdbv1.AerospikeNetworkTypeHostExternal:
-		accessAddress = append(accessAddress, initp.networkInfo.externalIP)
+		accessAddresses = initp.networkInfo.externalIPs
 		accessPort = mappedServicePort
 
 	case asdbv1.AerospikeNetworkTypeConfigured:
@@ -227,45 +302,50 @@ func (initp *InitParams) substituteEndpoint(networkType asdbv1.AerospikeNetworkT
 			os.Exit(1)
 		}
 
-		accessAddress = append(accessAddress, configuredIP)
+		accessAddresses = append(accessAddresses, configuredIP)
 		accessPort = mappedServicePort
 
 	case asdbv1.AerospikeNetworkTypeCustomInterface:
-		accessAddress = interfaceIPs
+		accessAddresses = interfaceIPs
 		accessPort = servicePort
 
 	case asdbv1.AerospikeNetworkTypeNetworkLoadBalancer:
-		accessAddress = append(accessAddress, loadBalancerAddress)
+		accessAddresses = append(accessAddresses, loadBalancerAddress)
 		accessPort = mappedServicePort
 
 	default:
-		accessAddress = append(accessAddress, initp.networkInfo.podIP)
+		accessAddresses = initp.networkInfo.podIPs
 		accessPort = servicePort
+	}
+
+	accessAddresses, err := initp.advertisableIPs(addressType+"-address", accessAddresses)
+	if err != nil {
+		return confString, err
 	}
 
 	// Store computed address to update the status later.
 	switch addressType {
 	case access:
-		initp.networkInfo.globalAddressesAndPorts.globalAccessAddress = accessAddress
+		initp.networkInfo.globalAddressesAndPorts.globalAccessAddress = accessAddresses
 		initp.networkInfo.globalAddressesAndPorts.globalAccessPort = accessPort
 
 	case alternateAccess:
-		initp.networkInfo.globalAddressesAndPorts.globalAlternateAccessAddress = accessAddress
+		initp.networkInfo.globalAddressesAndPorts.globalAlternateAccessAddress = accessAddresses
 		initp.networkInfo.globalAddressesAndPorts.globalAlternateAccessPort = accessPort
 
 	case tlsAccess:
-		initp.networkInfo.globalAddressesAndPorts.globalTLSAccessAddress = accessAddress
+		initp.networkInfo.globalAddressesAndPorts.globalTLSAccessAddress = accessAddresses
 		initp.networkInfo.globalAddressesAndPorts.globalTLSAccessPort = accessPort
 
 	case tlsAlternateAccess:
-		initp.networkInfo.globalAddressesAndPorts.globalTLSAlternateAccessAddress = accessAddress
+		initp.networkInfo.globalAddressesAndPorts.globalTLSAlternateAccessAddress = accessAddresses
 		initp.networkInfo.globalAddressesAndPorts.globalTLSAlternateAccessPort = accessPort
 	}
 
 	// Substitute in the configuration file.
 	// If multiple IPs are found, then add all of them in the specific addressType
 	var newStr string
-	for _, addr := range accessAddress {
+	for _, addr := range accessAddresses {
 		newStr += fmt.Sprintf("%s-address    %s\n        ", addressType, addr)
 	}
 
@@ -280,5 +360,5 @@ func (initp *InitParams) substituteEndpoint(networkType asdbv1.AerospikeNetworkT
 			strings.ReplaceAll(portString, strconv.Itoa(int(servicePort)), strconv.Itoa(int(accessPort))))
 	}
 
-	return confString
+	return confString, nil
 }
