@@ -128,9 +128,9 @@ func (initp *InitParams) getNodeMetadata() *asdbv1.AerospikePodStatus {
 	}
 
 	metadata := &asdbv1.AerospikePodStatus{
-		PodIP:          initp.networkInfo.podIP,
-		HostInternalIP: initp.networkInfo.internalIP,
-		HostExternalIP: initp.networkInfo.externalIP,
+		PodIP:          firstIP(initp.networkInfo.podIPs),
+		HostInternalIP: firstIP(initp.networkInfo.internalIPs),
+		HostExternalIP: firstIP(initp.networkInfo.externalIPs),
 		PodPort:        int(servicePort),
 		PodAdminPort:   adminPort,
 		Aerospike: asdbv1.AerospikeInstanceSummary{
