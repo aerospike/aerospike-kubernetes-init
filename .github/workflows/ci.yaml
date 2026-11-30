@@ -148,8 +148,11 @@ jobs:
   # Runs if at least one image built, so one failed build doesn't stop the
   # other image's scan. A job-level if can't read matrix, so each leg skips
   # its scan step if its own image didn't build.
+  # The name has no matrix expression, because a skipped job shows it
+  # unexpanded. GitHub appends the matrix values instead, so image is the only
+  # matrix key, and each leg looks up its build job from it.
   scan:
-    name: Vulnerability scan (${{ matrix.image }})
+    name: Vulnerability scan
     needs: [init-image, openshift-image]
     if: ${{ !cancelled() && (needs.init-image.result == 'success' || needs.openshift-image.result == 'success') }}
     runs-on: ubuntu-24.04
@@ -159,15 +162,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: aerospike-kubernetes-init
-            ref: ${{ needs.init-image.outputs.immutable-tag }}
-            build: ${{ needs.init-image.result }}
-          - image: aerospike-kubernetes-init-openshift
-            ref: ${{ needs.openshift-image.outputs.immutable-tag }}
-            build: ${{ needs.openshift-image.result }}
+        image:
+          - aerospike-kubernetes-init
+          - aerospike-kubernetes-init-openshift
     env:
-      IMG: ${{ matrix.ref }}
+      IMG: ${{ needs[matrix.image == 'aerospike-kubernetes-init' && 'init-image' || 'openshift-image'].outputs.immutable-tag }}
+      BUILD: ${{ needs[matrix.image == 'aerospike-kubernetes-init' && 'init-image' || 'openshift-image'].result }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
@@ -198,7 +198,7 @@ jobs:
 
       # Same thresholds as docker-build.yaml
       - name: Scan image
-        if: matrix.build == 'success'
+        if: env.BUILD == 'success'
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: |
