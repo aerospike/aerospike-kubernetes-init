@@ -119,7 +119,7 @@ jobs:
       packages: write
       attestations: write
       id-token: write
-    uses: aerospike/shared-workflows/.github/workflows/reusable_docker-build-deploy.yaml@5526175a68b220800c89b00689bbc42406969152 # main
+    uses: aerospike/shared-workflows/.github/workflows/reusable_docker-build-deploy.yaml@4cd44049d5263cb1608ace2a2947c181e9998235 # main
     with:
       jf-project: platforms
       image-name: aerospike-kubernetes-init
@@ -131,6 +131,8 @@ jobs:
       build-args-json: '{"VERSION": "${{ needs.prepare.outputs.version }}"}'
       # Same as the Makefile build targets
       no-cache: true
+      # The Dockerfile doesn't read the JFrog token, so don't mount it.
+      jfrog-token-secret: false
 
   # Runs as the non-root user 1001, like docker-buildx-build-push-openshift.
   openshift-image:
@@ -141,7 +143,7 @@ jobs:
       packages: write
       attestations: write
       id-token: write
-    uses: aerospike/shared-workflows/.github/workflows/reusable_docker-build-deploy.yaml@5526175a68b220800c89b00689bbc42406969152 # main
+    uses: aerospike/shared-workflows/.github/workflows/reusable_docker-build-deploy.yaml@4cd44049d5263cb1608ace2a2947c181e9998235 # main
     with:
       jf-project: platforms
       image-name: aerospike-kubernetes-init-openshift
@@ -150,6 +152,7 @@ jobs:
       jf-build-number: ${{ needs.prepare.outputs.version }}
       build-args-json: '{"VERSION": "${{ needs.prepare.outputs.version }}", "USER": "1001"}'
       no-cache: true
+      jfrog-token-secret: false
 
   # Both images run their own microdnf update, so their packages can differ.
   # Runs if at least one image built, so one failed build doesn't stop the
