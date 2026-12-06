@@ -20,6 +20,9 @@ on:
       - 'Makefile'
       - '.github/workflows/unit-tests.yaml'
 
+permissions:
+  contents: read
+
 jobs:
   run-unit-tests:
     name: run-unit-tests

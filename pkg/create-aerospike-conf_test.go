@@ -127,6 +127,11 @@ func TestSubstituteEndpoint(t *testing.T) {
 			loadBalancerAddress: externalIPv6,
 			wantErr:             true,
 		},
+		{
+			name:        "configured, node label missing: error",
+			networkType: asdbv1.AerospikeNetworkTypeConfigured,
+			wantErr:     true,
+		},
 	}
 
 	for _, tt := range tests {

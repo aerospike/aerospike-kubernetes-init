@@ -40,7 +40,8 @@ type networkInfo struct {
 	serviceTLSName                        string
 
 	// All IP families, primary first.
-	podIPs      []string
+	podIPs []string
+	// hostIPs holds only MY_HOST_IP; a slice to match the fields around it.
 	hostIPs     []string
 	internalIPs []string
 	externalIPs []string
@@ -76,6 +77,9 @@ const (
 	configuredAccessIPLabel          = "aerospike.com/configured-access-address"
 	configuredAlternateAccessIPLabel = "aerospike.com/configured-alternate-access-address"
 	networkStatusAnnotation          = "k8s.v1.cni.cncf.io/network-status"
+
+	// podIPsEnvVar holds every pod IP, comma separated, primary family first.
+	podIPsEnvVar = "MY_POD_IPS"
 )
 
 func getNamespacedName(name, namespace string) types.NamespacedName {
@@ -327,7 +331,9 @@ func (initp *InitParams) setIPAndPorts(ctx context.Context) (err error) {
 
 	if initp.isNodeNetwork() {
 		if netInfo.internalIPs, netInfo.externalIPs, netInfo.configureAccessIP,
-			netInfo.configuredAlterAccessIP, err = getHostIPS(ctx, initp.k8sClient, netInfo.hostIPs[0]); err != nil {
+			netInfo.configuredAlterAccessIP, err = getHostIPS(
+			ctx, initp.k8sClient, netInfo.hostIPs[0], netInfo.advertiseIPv6,
+		); err != nil {
 			return err
 		}
 	}
@@ -342,13 +348,10 @@ func (initp *InitParams) setIPAndPorts(ctx context.Context) (err error) {
 		return err
 	}
 
-	// status.podIPs lists status.podIP (MY_POD_IP) first. On a pod's first start kubelet may not have
-	// published it yet, so keep the MY_POD_IP seed until it has.
-	if len(pod.Status.PodIPs) > 0 {
-		netInfo.podIPs = make([]string, 0, len(pod.Status.PodIPs))
-		for _, podIP := range pod.Status.PodIPs {
-			netInfo.podIPs = append(netInfo.podIPs, podIP.IP)
-		}
+	if netInfo.podIPs, err = resolvePodIPs(
+		os.Getenv(podIPsEnvVar), pod.Status.PodIPs, netInfo.podIPs[0], netInfo.advertiseIPv6,
+	); err != nil {
+		return err
 	}
 
 	initp.logger.Info("Gathering custom Interface related info if given")
@@ -387,6 +390,41 @@ func (initp *InitParams) setIPAndPorts(ctx context.Context) (err error) {
 	initp.logger.Info("Gathered custom Interface related info")
 
 	return nil
+}
+
+// resolvePodIPs returns the pod's IPs, primary family first.
+// It prefers envPodIPs (MY_POD_IPS). A pod created by an operator that does not set it falls
+// back to the pod status, which kubelet may not have published yet on the pod's first start.
+func resolvePodIPs(
+	envPodIPs string, statusPodIPs []corev1.PodIP, primaryPodIP string, advertiseIPv6 bool,
+) ([]string, error) {
+	var podIPs []string
+
+	for _, ip := range strings.Split(envPodIPs, ",") {
+		if ip = strings.TrimSpace(ip); ip != "" {
+			podIPs = append(podIPs, ip)
+		}
+	}
+
+	if len(podIPs) > 0 {
+		return podIPs, nil
+	}
+
+	for idx := range statusPodIPs {
+		podIPs = append(podIPs, statusPodIPs[idx].IP)
+	}
+
+	if len(podIPs) > 0 {
+		return podIPs, nil
+	}
+
+	if advertiseIPv6 {
+		// Failing reruns the init container, by when the status is published.
+		return nil, fmt.Errorf("pod IPs not available yet: %s is not set and status.podIPs is empty",
+			podIPsEnvVar)
+	}
+
+	return []string{primaryPodIP}, nil
 }
 
 // Get tls, info port
@@ -490,10 +528,12 @@ func (f *familyIPs) ordered(primaryIPv4 bool) []string {
 }
 
 // getHostIPS returns the node's internal and external IPs, at most one per family, with hostIP's
-// family first. A missing primary-family address falls back to hostIP, as before; a missing
-// secondary-family external IP falls back to that family's internal IP, mirroring the primary.
+// family first. A missing primary-family internal IP falls back to hostIP, as before.
+// Internal IPs stand in for external ones only when the node has no external IP that can be
+// advertised: IPv4, or IPv6 with advertiseIPv6. Otherwise only the real external IPs are returned,
+// so an external client is not handed an internal address next to a reachable one.
 // Note: the IPs returned from here should match the IPs used in the node summary.
-func getHostIPS(ctx context.Context, k8sClient client.Client, hostIP string) (
+func getHostIPS(ctx context.Context, k8sClient client.Client, hostIP string, advertiseIPv6 bool) (
 	internalIPs, externalIPs []string, configuredAccessIP, configuredAlternateAccessIP string, err error) {
 	internalIPs = []string{hostIP}
 	externalIPs = []string{hostIP}
@@ -530,12 +570,17 @@ func getHostIPS(ctx context.Context, k8sClient client.Client, hostIP string) (
 				nodeInternalIPs.set(hostIP)
 			}
 
-			if nodeExternalIPs.get(primaryIPv4) == "" {
-				nodeExternalIPs.set(hostIP)
-			}
+			// An IPv6 external IP is dropped later without advertise-ipv6, so it does not count.
+			hasExternalIP := nodeExternalIPs.v4 != "" || (advertiseIPv6 && nodeExternalIPs.v6 != "")
 
-			if nodeExternalIPs.get(!primaryIPv4) == "" {
-				nodeExternalIPs.set(nodeInternalIPs.get(!primaryIPv4))
+			if !hasExternalIP {
+				if nodeExternalIPs.get(primaryIPv4) == "" {
+					nodeExternalIPs.set(hostIP)
+				}
+
+				if nodeExternalIPs.get(!primaryIPv4) == "" {
+					nodeExternalIPs.set(nodeInternalIPs.get(!primaryIPv4))
+				}
 			}
 
 			internalIPs = nodeInternalIPs.ordered(primaryIPv4)

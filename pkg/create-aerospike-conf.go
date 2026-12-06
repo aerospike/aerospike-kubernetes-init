@@ -132,6 +132,7 @@ func (initp *InitParams) createAerospikeConf() error {
 	// If host networking is used force heartbeat and fabric to advertise network
 	// interface bound to K8s node's host network.
 	if initp.networkInfo.hostNetwork {
+		// With host networking the pod IPs are the node's IPs.
 		var hostIPs []string
 
 		if hostIPs, err = initp.advertisableIPs(asdbv1.ConfKeyNetworkHeartbeat+"/"+asdbv1.ConfKeyNetworkFabric,
@@ -296,10 +297,9 @@ func (initp *InitParams) substituteEndpoint(networkType asdbv1.AerospikeNetworkT
 
 	case asdbv1.AerospikeNetworkTypeConfigured:
 		if configuredIP == "" {
-			initp.logger.Error(fmt.Errorf("configureIP missing"),
-				fmt.Sprintf("Please set %s and %s node label to use NetworkPolicy configuredIP for "+
-					"access and alternateAccess addresses", configuredAccessIPLabel, configuredAlternateAccessIPLabel))
-			os.Exit(1)
+			return confString, fmt.Errorf("configuredIP missing: set %s and %s node labels to use NetworkPolicy "+
+				"configuredIP for access and alternateAccess addresses",
+				configuredAccessIPLabel, configuredAlternateAccessIPLabel)
 		}
 
 		accessAddresses = append(accessAddresses, configuredIP)
