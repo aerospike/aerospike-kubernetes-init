@@ -275,10 +275,12 @@ func (initp *InitParams) substituteEndpoint(networkType asdbv1.AerospikeNetworkT
 
 	servicePort := initp.networkInfo.servicePort
 	mappedServicePort := initp.networkInfo.mappedServicePort
+	loadBalancerServicePort := initp.networkInfo.loadBalancerServicePort
 
 	if addressType == tlsAccess || addressType == tlsAlternateAccess {
 		servicePort = initp.networkInfo.serviceTLSPort
 		mappedServicePort = initp.networkInfo.mappedServiceTLSPort
+		loadBalancerServicePort = initp.networkInfo.loadBalancerServiceTLSPort
 	}
 
 	//nolint:exhaustive // fallback to default
@@ -311,7 +313,7 @@ func (initp *InitParams) substituteEndpoint(networkType asdbv1.AerospikeNetworkT
 
 	case asdbv1.AerospikeNetworkTypeNetworkLoadBalancer:
 		accessAddresses = append(accessAddresses, loadBalancerAddress)
-		accessPort = mappedServicePort
+		accessPort = loadBalancerServicePort
 
 	default:
 		accessAddresses = initp.networkInfo.podIPs
