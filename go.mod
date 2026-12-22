@@ -1,6 +1,6 @@
 module github.com/aerospike/aerospike-kubernetes-init
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/aerospike/aerospike-kubernetes-operator/v4 v4.7.1-0.20261206184004-10abf1fde7b1
