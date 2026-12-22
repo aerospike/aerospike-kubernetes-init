@@ -113,13 +113,13 @@ func TestSubstituteEndpoint(t *testing.T) {
 			wantEndpoints: []string{"34.0.0.1:30000", "[2600::1]:30000"},
 		},
 		{
-			name:                "networkLoadBalancer, flag on: only the load balancer address, mapped port",
+			name:                "networkLoadBalancer, flag on: only the load balancer address, load balancer port",
 			networkType:         asdbv1.AerospikeNetworkTypeNetworkLoadBalancer,
 			loadBalancerAddress: "nlb.example.com",
 			podIPs:              []string{podIPv4, podIPv6},
 			advertiseIPv6:       true,
-			wantLines:           []string{"access-address    nlb.example.com", "access-port    30000"},
-			wantEndpoints:       []string{"nlb.example.com:30000"},
+			wantLines:           []string{"access-address    nlb.example.com", "access-port    31000"},
+			wantEndpoints:       []string{"nlb.example.com:31000"},
 		},
 		{
 			name:                "networkLoadBalancer, IPv6 address, flag off: error",
@@ -137,11 +137,12 @@ func TestSubstituteEndpoint(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			initp := newTestInitParams(&networkInfo{
-				servicePort:       3000,
-				mappedServicePort: 30000,
-				podIPs:            tt.podIPs,
-				externalIPs:       tt.externalIPs,
-				advertiseIPv6:     tt.advertiseIPv6,
+				servicePort:             3000,
+				mappedServicePort:       30000,
+				loadBalancerServicePort: 31000,
+				podIPs:                  tt.podIPs,
+				externalIPs:             tt.externalIPs,
+				advertiseIPv6:           tt.advertiseIPv6,
 			})
 
 			conf, err := initp.substituteEndpoint(

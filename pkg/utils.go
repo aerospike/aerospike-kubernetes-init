@@ -68,6 +68,10 @@ type networkInfo struct {
 	heartBeatPort        int32
 	heartBeatTLSPort     int32
 
+	// Ports advertised for networkLoadBalancer: the pod's NodePorts.
+	loadBalancerServicePort    int32
+	loadBalancerServiceTLSPort int32
+
 	multiPodPerHost bool
 	hostNetwork     bool
 	advertiseIPv6   bool
@@ -323,6 +327,18 @@ func (initp *InitParams) setIPAndPorts(ctx context.Context) (err error) {
 		}
 	} else {
 		// Use the actual ports.
+		netInfo.mappedServicePort = netInfo.servicePort
+		netInfo.mappedServiceTLSPort = netInfo.serviceTLSPort
+		netInfo.mappedAdminPort = netInfo.adminPort
+		netInfo.mappedAdminTLSPort = netInfo.adminTLSPort
+	}
+
+	netInfo.loadBalancerServicePort = netInfo.mappedServicePort
+	netInfo.loadBalancerServiceTLSPort = netInfo.mappedServiceTLSPort
+
+	// With host networking the server listens on the node itself, so the host access types
+	// use the actual ports. networkLoadBalancer keeps the NodePorts.
+	if netInfo.hostNetwork {
 		netInfo.mappedServicePort = netInfo.servicePort
 		netInfo.mappedServiceTLSPort = netInfo.serviceTLSPort
 		netInfo.mappedAdminPort = netInfo.adminPort
